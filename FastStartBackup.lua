@@ -7,7 +7,7 @@
 local function FastStart()
 	-- Define descriptive attributes of the custom extension that are displayed on the Tracker settings
 	local self = {}
-	self.version = "1.0"
+	self.version = "1.2"
 	self.name = "FastStart"
 	self.author = "Eko"
 	self.description = "This extension speeds up the start of the game for FRLG"
@@ -17,7 +17,7 @@ local function FastStart()
 	self.requiredExtKeys = {}
 
 	-- Replace "MyUsername" and "ExtensionRepo" to match your GitHub repo url, if any
-	self.github = "MyUsername/ExtensionRepo"
+	self.github = "cv-eko/IronMonFireRedSoulLink"
 
 	-- Remove this attribute if no host website available for this extension
 	self.url = string.format("https://github.com/%s", self.github or "")
@@ -70,8 +70,165 @@ local function FastStart()
 	local RIVAL_BATTLE_TUTORIAL = 3
 
 	-- ============================================================================
-	-- Your post-rival script result
+	-- Level cap code
 	-- ============================================================================
+	local G_PLAYER_PARTY_COUNT = 0x02024029
+	local G_PLAYER_PARTY       = 0x02024284
+
+	local MON_SIZE = 100
+
+	local MON_CHECKSUM_OFFSET = 28
+	local MON_SECURE_OFFSET   = 32
+	local MON_LEVEL_OFFSET    = 84
+	local MON_HP_OFFSET       = 86
+	local MON_MAX_HP_OFFSET   = 88
+	local MON_ATTACK_OFFSET   = 90
+	local MON_DEFENSE_OFFSET  = 92
+	local MON_SPEED_OFFSET    = 94
+	local MON_SPATK_OFFSET    = 96
+	local MON_SPDEF_OFFSET    = 98
+
+	-- Badge flags: fill these from constants/flags.h
+	local FLAG_BADGE01_GET = 0x0820 -- Boulder Badge
+	local FLAG_BADGE02_GET = 0x0821 -- Cascade Badge
+	local FLAG_BADGE03_GET = 0x0822 -- Thunder Badge
+	local FLAG_BADGE04_GET = 0x0823 -- Rainbow Badge
+	local FLAG_BADGE05_GET = 0x0824 -- Soul Badge
+	local FLAG_BADGE06_GET = 0x0825 -- Marsh Badge
+	local FLAG_BADGE07_GET = 0x0826 -- Volcano Badge
+	local FLAG_BADGE08_GET = 0x0827 -- Earth Badge
+
+	-- Elite Four / Champion flags: fill these from constants/flags.h
+	local FLAG_DEFEATED_LORELEI  = 0x4B8 -- TODO
+	local FLAG_DEFEATED_BRUNO    = 0x4B9 -- TODO
+	local FLAG_DEFEATED_AGATHA   = 0x4BA -- TODO
+	local FLAG_DEFEATED_LANCE    = 0x4BB -- TODO
+	local FLAG_DEFEATED_CHAMPION = 0x4BC -- TODO, if available
+
+	local LEVEL_CAPS = {
+		BROCK     = 14,
+		MISTY     = 21,
+		LT_SURGE  = 24,
+		ERIKA     = 29,
+		KOGA      = 43,
+		SABRINA   = 43,
+		BLAINE    = 47,
+		GIOVANNI  = 50,
+
+		LORELEI   = 54,
+		BRUNO     = 56,
+		AGATHA    = 58,
+		LANCE     = 60,
+		CHAMPION  = 63,
+	}
+
+	-- ============================================================================
+	-- Helper functions
+	-- ============================================================================
+
+	local cappedExpSnapshots = {}
+
+	-- Gen 3 Pokémon secure-data substruct order.
+	-- 0 = Growth, 1 = Attacks, 2 = EVs/Contest, 3 = Misc
+	local SUBSTRUCT_ORDERS = {
+		{0, 1, 2, 3}, -- GAEM
+		{0, 1, 3, 2}, -- GAME
+		{0, 2, 1, 3}, -- GEAM
+		{0, 2, 3, 1}, -- GEMA
+		{0, 3, 1, 2}, -- GMAE
+		{0, 3, 2, 1}, -- GMEA
+
+		{1, 0, 2, 3}, -- AGEM
+		{1, 0, 3, 2}, -- AGME
+		{1, 2, 0, 3}, -- AEGM
+		{1, 2, 3, 0}, -- AEMG
+		{1, 3, 0, 2}, -- AMGE
+		{1, 3, 2, 0}, -- AMEG
+
+		{2, 0, 1, 3}, -- EGAM
+		{2, 0, 3, 1}, -- EGMA
+		{2, 1, 0, 3}, -- EAGM
+		{2, 1, 3, 0}, -- EAMG
+		{2, 3, 0, 1}, -- EMGA
+		{2, 3, 1, 0}, -- EMAG
+
+		{3, 0, 1, 2}, -- MGAE
+		{3, 0, 2, 1}, -- MGEA
+		{3, 1, 0, 2}, -- MAGE
+		{3, 1, 2, 0}, -- MAEG
+		{3, 2, 0, 1}, -- MEGA
+		{3, 2, 1, 0}, -- MEAG
+	}
+
+	local function getPartyCount()
+		return memory.read_u8(G_PLAYER_PARTY_COUNT, "System Bus")
+	end
+
+	local function getMonAddr(slot)
+		return G_PLAYER_PARTY + slot * MON_SIZE
+	end
+
+	local function getMonKey(monAddr)
+		local personality = memory.read_u32_le(monAddr, "System Bus")
+		local otId = memory.read_u32_le(monAddr + 4, "System Bus")
+		return personality ~ otId
+	end
+
+	local function getGrowthSubstructOffset(monAddr)
+		local personality = memory.read_u32_le(monAddr, "System Bus")
+		local orderIndex = (personality % 24) + 1
+		local order = SUBSTRUCT_ORDERS[orderIndex]
+
+		for i = 1, 4 do
+			if order[i] == 0 then -- Growth substruct
+				return MON_SECURE_OFFSET + ((i - 1) * 12)
+			end
+		end
+
+		return nil
+	end
+
+	local function readMonExp(monAddr)
+		local key = getMonKey(monAddr)
+		local growthOffset = getGrowthSubstructOffset(monAddr)
+
+		if growthOffset == nil then
+			return 0
+		end
+
+		local encryptedExp = memory.read_u32_le(monAddr + growthOffset + 4, "System Bus")
+		return encryptedExp ~ key
+	end
+
+	local function recalculateMonChecksum(monAddr)
+		local key = getMonKey(monAddr)
+		local checksum = 0
+
+		for i = 0, 44, 4 do
+			local encryptedWord = memory.read_u32_le(monAddr + MON_SECURE_OFFSET + i, "System Bus")
+			local decryptedWord = encryptedWord ~ key
+
+			checksum = checksum + (decryptedWord & 0xFFFF)
+			checksum = checksum + ((decryptedWord >> 16) & 0xFFFF)
+			checksum = checksum & 0xFFFF
+		end
+
+		memory.write_u16_le(monAddr + MON_CHECKSUM_OFFSET, checksum, "System Bus")
+	end
+
+	local function writeMonExp(monAddr, exp)
+		local key = getMonKey(monAddr)
+		local growthOffset = getGrowthSubstructOffset(monAddr)
+
+		if growthOffset == nil then
+			return
+		end
+
+		local encryptedExp = exp ~ key
+		memory.write_u32_le(monAddr + growthOffset + 4, encryptedExp, "System Bus")
+
+		recalculateMonChecksum(monAddr)
+	end
 
 	local function read8(addr)
 		return memory.read_u8(addr, "System Bus")
@@ -250,6 +407,28 @@ local function FastStart()
 		console.log(string.format("Set var 0x%04X = %d", varId, value))
 	end
 
+	local function getFlag(flagId)
+		if flagId == 0x0000 then
+			console.log("ERROR: getFlag called with 0x0000. Fill in your FLAG constant.")
+			return false
+		end
+
+		local saveBlock1 = getSaveBlock1()
+
+		if saveBlock1 == 0 or saveBlock1 == 0xFFFFFFFF then
+			console.log("ERROR: gSaveBlock1Ptr not ready")
+			return false
+		end
+
+		local byteOffset = math.floor(flagId / 8)
+		local bitOffset = flagId % 8
+		local addr = saveBlock1 + EVENT_FLAGS_OFFSET + byteOffset
+
+		local value = memory.read_u8(addr, "System Bus")
+
+		return (value & (1 << bitOffset)) ~= 0
+	end
+
 	local function setFlag(flagId)
 		if flagId == 0x0000 then
 			console.log("ERROR: setFlag called with 0x0000. Fill in your FLAG constant.")
@@ -274,6 +453,140 @@ local function FastStart()
 
 		console.log(string.format("Set flag 0x%04X at 0x%08X", flagId, addr))
 	end
+
+	local function getNextLevelCap()
+		-- Before first badge: Brock
+		if not getFlag(FLAG_BADGE01_GET) then
+			return LEVEL_CAPS.BROCK
+		end
+
+		-- Before second badge: Misty
+		if not getFlag(FLAG_BADGE02_GET) then
+			return LEVEL_CAPS.MISTY
+		end
+
+		-- Before third badge: Lt. Surge
+		if not getFlag(FLAG_BADGE03_GET) then
+			return LEVEL_CAPS.LT_SURGE
+		end
+
+		-- Before fourth badge: Erika
+		if not getFlag(FLAG_BADGE04_GET) then
+			return LEVEL_CAPS.ERIKA
+		end
+
+		-- Before fifth badge: Koga
+		if not getFlag(FLAG_BADGE05_GET) then
+			return LEVEL_CAPS.KOGA
+		end
+
+		-- Before sixth badge: Sabrina
+		if not getFlag(FLAG_BADGE06_GET) then
+			return LEVEL_CAPS.SABRINA
+		end
+
+		-- Before seventh badge: Blaine
+		if not getFlag(FLAG_BADGE07_GET) then
+			return LEVEL_CAPS.BLAINE
+		end
+
+		-- Before eighth badge: Giovanni
+		if not getFlag(FLAG_BADGE08_GET) then
+			return LEVEL_CAPS.GIOVANNI
+		end
+
+		-- After all badges: Elite Four / Champion sequence.
+		if not getFlag(FLAG_DEFEATED_LORELEI) then
+			return LEVEL_CAPS.LORELEI
+		end
+
+		if not getFlag(FLAG_DEFEATED_BRUNO) then
+			return LEVEL_CAPS.BRUNO
+		end
+
+		if not getFlag(FLAG_DEFEATED_AGATHA) then
+			return LEVEL_CAPS.AGATHA
+		end
+
+		if not getFlag(FLAG_DEFEATED_LANCE) then
+			return LEVEL_CAPS.LANCE
+		end
+
+		if not getFlag(FLAG_DEFEATED_CHAMPION) then
+			return LEVEL_CAPS.CHAMPION
+		end
+
+		-- Post-game fallback.
+		return LEVEL_CAPS.CHAMPION
+	end
+
+	local function snapshotCappedMons()
+		cappedExpSnapshots = {}
+
+		local cap = getNextLevelCap()
+		local partyCount = getPartyCount()
+
+		console.log("Current level cap = " .. tostring(cap))
+
+		for slot = 0, partyCount - 1 do
+			local monAddr = getMonAddr(slot)
+			local level = memory.read_u8(monAddr + MON_LEVEL_OFFSET, "System Bus")
+
+			if level >= cap then
+				cappedExpSnapshots[slot] = {
+					exp = readMonExp(monAddr),
+					level = level,
+					maxHp = memory.read_u16_le(monAddr + MON_MAX_HP_OFFSET, "System Bus"),
+					attack = memory.read_u16_le(monAddr + MON_ATTACK_OFFSET, "System Bus"),
+					defense = memory.read_u16_le(monAddr + MON_DEFENSE_OFFSET, "System Bus"),
+					speed = memory.read_u16_le(monAddr + MON_SPEED_OFFSET, "System Bus"),
+					spAtk = memory.read_u16_le(monAddr + MON_SPATK_OFFSET, "System Bus"),
+					spDef = memory.read_u16_le(monAddr + MON_SPDEF_OFFSET, "System Bus"),
+				}
+
+				console.log(string.format(
+					"Level cap snapshot: slot %d level %d cap %d exp %d",
+					slot + 1,
+					level,
+					cap,
+					cappedExpSnapshots[slot].exp
+				))
+			end
+		end
+	end
+
+	local function restoreCappedMons()
+		for slot, snapshot in pairs(cappedExpSnapshots) do
+			local monAddr = getMonAddr(slot)
+
+			writeMonExp(monAddr, snapshot.exp)
+
+			-- Restore level/stats in case the game already processed a level-up.
+			memory.write_u8(monAddr + MON_LEVEL_OFFSET, snapshot.level, "System Bus")
+			memory.write_u16_le(monAddr + MON_MAX_HP_OFFSET, snapshot.maxHp, "System Bus")
+			memory.write_u16_le(monAddr + MON_ATTACK_OFFSET, snapshot.attack, "System Bus")
+			memory.write_u16_le(monAddr + MON_DEFENSE_OFFSET, snapshot.defense, "System Bus")
+			memory.write_u16_le(monAddr + MON_SPEED_OFFSET, snapshot.speed, "System Bus")
+			memory.write_u16_le(monAddr + MON_SPATK_OFFSET, snapshot.spAtk, "System Bus")
+			memory.write_u16_le(monAddr + MON_SPDEF_OFFSET, snapshot.spDef, "System Bus")
+
+			-- Clamp current HP if max HP was restored lower.
+			local currentHp = memory.read_u16_le(monAddr + MON_HP_OFFSET, "System Bus")
+			if currentHp > snapshot.maxHp then
+				memory.write_u16_le(monAddr + MON_HP_OFFSET, snapshot.maxHp, "System Bus")
+			end
+
+			console.log(string.format(
+				"Level cap restored: slot %d level %d exp %d",
+				slot + 1,
+				snapshot.level,
+				snapshot.exp
+			))
+		end
+
+		cappedExpSnapshots = {}
+	end
+
 
 	local function applyPostRivalProgression()
 		console.log("Applying post-rival Oak progression...")
@@ -444,10 +757,6 @@ local function FastStart()
 	-- Executed once every 30 frames, after any battle related data from game memory is read in
 	local appliedPostRivalProgression = false
 
-	function self.afterBattleEnds()
-
-	end
-
 	-- Executed once every 30 frames or after any redraw event is scheduled (i.e. most button presses)
 	function self.afterRedraw()
 		-- [ADD CODE HERE]
@@ -464,6 +773,8 @@ local function FastStart()
 		-- [ADD CODE HERE]
 		local labScene = getVar(VAR_MAP_SCENE_PALLET_TOWN_PROFESSOR_OAKS_LAB)
 		console.log("Battle Begins")
+		snapshotCappedMons()
+
 		if labScene < 6 then
 			clearRivalBattleTutorial()
 		end
@@ -474,6 +785,8 @@ local function FastStart()
 	-- Executed after a battle ends, and only once per battle
 	function self.afterBattleEnds()
 		-- [ADD CODE HERE]
+		restoreCappedMons()
+
 		console.log("Battle Ends")
 		if appliedPostRivalProgression then
 			return
