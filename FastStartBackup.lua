@@ -7,7 +7,7 @@
 local function FastStart()
 	-- Define descriptive attributes of the custom extension that are displayed on the Tracker settings
 	local self = {}
-	self.version = "1.2"
+	self.version = "1.3"
 	self.name = "FastStart"
 	self.author = "Eko"
 	self.description = "This extension speeds up the start of the game for FRLG"
@@ -661,7 +661,7 @@ local function FastStart()
 	function self.downloadAndInstallUpdate()
 		-- Note: After the extension files are downloaded from Github and unzipped, you may have extra files in there that aren't needed for the extension to work
 		-- Refer to the documentation in TrackerAPI to learn more about how to exclude these files/folders, as well as how to download from a specific release branch
-		local extensionFilenameKey = "CodeExtensionTemplate" -- REPLACE WITH FILENAME OF EXTENSION
+		local extensionFilenameKey = "FastStart" -- REPLACE WITH FILENAME OF EXTENSION
 		local success = TrackerAPI.updateExtension(extensionFilenameKey)
 		return success
 	end
